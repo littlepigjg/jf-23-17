@@ -47,8 +47,8 @@ export interface GameStore extends GameState {
   triggerEvent: () => void;
   resolveEventChoice: (choiceId: string) => string;
 
-  completeQuest: (questId: string) => void;
-  claimQuest: (questId: string) => boolean;
+  completeQuest: () => void;
+  claimQuest: (questId: string) => { success: boolean; narrativeText?: string };
 
   updateQuestProgress: (
     type: 'trade' | 'defeat' | 'deliver' | 'visit',
@@ -56,6 +56,11 @@ export interface GameStore extends GameState {
     goodId?: string,
     planetId?: string
   ) => void;
+
+  unlockDependentQuests: (questId: string) => string[];
+  isQuestUnlocked: (questId: string) => boolean;
+  getPendingNarrative: () => string | null;
+  clearPendingNarrative: () => void;
 }
 
 const initFromMarket = () => {
@@ -63,12 +68,22 @@ const initFromMarket = () => {
   return { marketState: market, planetPrices: prices };
 };
 
+const determineInitialStatus = (questId: string): QuestStatus => {
+  const q = getQuest(questId);
+  if (!q) return 'locked';
+  if (!q.prerequisiteQuestIds || q.prerequisiteQuestIds.length === 0) {
+    return 'active';
+  }
+  return 'locked';
+};
+
 const createInitialState = (): GameState => {
   const { marketState, planetPrices } = initFromMarket();
   const quests: QuestState[] = QUESTS.map((q) => ({
     id: q.id,
-    status: 'active' as QuestStatus,
+    status: determineInitialStatus(q.id),
     progress: 0,
+    unlockedAt: determineInitialStatus(q.id) === 'active' ? Date.now() : undefined,
   }));
 
   return {
@@ -100,13 +115,14 @@ const createInitialState = (): GameState => {
   };
 };
 
-export const useGameStore = create<GameStore>((set, get) => ({
+export const useGameStore = create<GameStore & { _pendingNarrative: string | null }>((set, get) => ({
   ...createInitialState(),
+  _pendingNarrative: null,
 
   hasSave: () => localStorageAdapter.hasSave(),
 
   newGame: () => {
-    set(createInitialState());
+    set({ ...createInitialState(), _pendingNarrative: null });
   },
 
   loadGame: () => {
@@ -117,10 +133,23 @@ export const useGameStore = create<GameStore>((set, get) => ({
       parsed.marketState
     );
 
+    const quests = QUESTS.map((q) => {
+      const existing = parsed.quests?.find((qs: QuestState) => qs.id === q.id);
+      if (existing) return existing;
+      return {
+        id: q.id,
+        status: determineInitialStatus(q.id),
+        progress: 0,
+        unlockedAt: determineInitialStatus(q.id) === 'active' ? Date.now() : undefined,
+      };
+    });
+
     set({
       ...parsed,
       marketState: market,
       planetPrices: prices,
+      quests,
+      _pendingNarrative: null,
     });
     return { success: true, offlineTicks: ticksApplied };
   },
@@ -192,7 +221,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
         c.goodId === goodId ? { ...c, quantity: newQty, avgCost: Math.round(newAvg) } : c
       );
     } else {
-      newCargo.push({ goodId, quantity, avgCost: price });
+      newCargo.push({ goodId: goodId, quantity: quantity, avgCost: price });
     }
 
     const { market, planetPrices } = MarketService.applyTradeImpact(
@@ -245,7 +274,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
       planetPrices,
     });
 
-    const store = get();
+    const store = get() as GameStore;
     store.updateQuestProgress('trade', 1);
 
     const quest = QUESTS.find(
@@ -377,7 +406,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
         planetPrices,
       });
 
-      const store = get();
+      const store = get() as GameStore;
       store.updateQuestProgress('visit', 1, undefined, toPlanet);
       store.saveGame();
     } else {
@@ -499,8 +528,47 @@ export const useGameStore = create<GameStore>((set, get) => ({
     return choice.result.message;
   },
 
+  isQuestUnlocked: (questId) => {
+    const state = get();
+    const qs = state.quests.find((q) => q.id === questId);
+    if (!qs) return false;
+    return qs.status !== 'locked';
+  },
+
+  unlockDependentQuests: (completedQuestId) => {
+    const state = get();
+    const unlockedIds: string[] = [];
+
+    const newQuests = state.quests.map((qs) => {
+      if (qs.status !== 'locked') return qs;
+      const q = getQuest(qs.id);
+      if (!q || !q.prerequisiteQuestIds) return qs;
+
+      const allPrereqsComplete = q.prerequisiteQuestIds.every((preId) => {
+        if (preId === completedQuestId) return true;
+        const preQs = state.quests.find((pq) => pq.id === preId);
+        return preQs && (preQs.status === 'completed' || preQs.status === 'claimed');
+      });
+
+      if (allPrereqsComplete) {
+        unlockedIds.push(qs.id);
+        if (q.storyIntro) {
+          const s = get() as GameStore & { _pendingNarrative: string | null };
+          s._pendingNarrative = q.storyIntro;
+        }
+        return { ...qs, status: 'active' as QuestStatus, unlockedAt: Date.now() };
+      }
+      return qs;
+    });
+
+    set({ quests: newQuests });
+    return unlockedIds;
+  },
+
   updateQuestProgress: (type, amount = 1, goodId, planetId) => {
     const state = get();
+    const newlyCompleted: string[] = [];
+
     const newQuests = state.quests.map((qs) => {
       if (qs.status !== 'active') return qs;
       const q = getQuest(qs.id);
@@ -514,23 +582,96 @@ export const useGameStore = create<GameStore>((set, get) => ({
       }
 
       const newProgress = Math.min(qs.progress + amount, q.target);
+      const wasActive = qs.status === 'active';
       const newStatus: QuestStatus = newProgress >= q.target ? 'completed' : 'active';
+      if (wasActive && newStatus === 'completed') {
+        newlyCompleted.push(qs.id);
+      }
       return { ...qs, progress: newProgress, status: newStatus };
     });
+
     set({ quests: newQuests });
+
+    for (const completedId of newlyCompleted) {
+      const q = getQuest(completedId);
+      if (q?.storyOutro) {
+        const s = get() as GameStore & { _pendingNarrative: string | null };
+        s._pendingNarrative = q.storyOutro;
+      }
+      get().unlockDependentQuests(completedId);
+    }
   },
 
-  completeQuest: (_questId) => {
+  completeQuest: () => {
     // legacy helper
+  },
+
+  getPendingNarrative: () => {
+    return (get() as GameStore & { _pendingNarrative: string | null })._pendingNarrative;
+  },
+
+  clearPendingNarrative: () => {
+    set({ _pendingNarrative: null } as GameStore & { _pendingNarrative: string | null });
   },
 
   claimQuest: (questId) => {
     const state = get();
     const qs = state.quests.find((q) => q.id === questId);
     const q = getQuest(questId);
-    if (!qs || !q || qs.status !== 'completed') return false;
+    if (!qs || !q || qs.status !== 'completed') return { success: false };
 
-    const newCredits = state.credits + q.rewardCredits;
+    const newCredits = state.credits + (q.reward.credits ?? 0);
+    let newCurrentShield = state.ship.currentShield;
+    let newCargo = [...state.cargo];
+    const capacity = state.ship.cargoCapacity;
+    let newWeaponLevel = state.ship.weaponLevel;
+    let newShieldLevel = state.ship.shieldLevel;
+    let newCargoLevel = state.ship.cargoLevel;
+    let newDamage = state.ship.damage;
+    let newMaxShield = state.ship.maxShield;
+    let newCargoCapacity = state.ship.cargoCapacity;
+
+    if (q.reward.shieldRepair) {
+      newCurrentShield = Math.min(state.ship.maxShield, newCurrentShield + q.reward.shieldRepair);
+    }
+
+    if (q.reward.cargoBonus) {
+      let used = newCargo.reduce((s, c) => s + c.quantity, 0);
+      for (const item of q.reward.cargoBonus) {
+        if (used >= capacity) break;
+        const space = capacity - used;
+        const qty = Math.min(item.quantity, space);
+        if (qty <= 0) continue;
+        const existing = newCargo.find((c) => c.goodId === item.goodId);
+        const good = getGood(item.goodId);
+        const cost = good?.basePrice ?? 0;
+        if (existing) {
+          const newQty = existing.quantity + qty;
+          const newAvg = (existing.avgCost * existing.quantity + cost * qty) / newQty;
+          newCargo = newCargo.map((c) =>
+            c.goodId === item.goodId ? { ...c, quantity: newQty, avgCost: Math.round(newAvg) } : c
+          );
+        } else {
+          newCargo.push({ goodId: item.goodId, quantity: qty, avgCost: cost });
+        }
+        used += qty;
+      }
+    }
+
+    if (q.reward.unlockUpgrade) {
+      if (q.reward.unlockUpgrade === 'weapon') {
+        newWeaponLevel = Math.min(state.ship.weaponLevel + 1, WEAPON_UPGRADES.length);
+        newDamage = getDamageAtLevel(newWeaponLevel);
+      } else if (q.reward.unlockUpgrade === 'shield') {
+        newShieldLevel = Math.min(state.ship.shieldLevel + 1, SHIELD_UPGRADES.length);
+        newMaxShield = getShieldAtLevel(newShieldLevel);
+        newCurrentShield = newMaxShield;
+      } else if (q.reward.unlockUpgrade === 'cargo') {
+        newCargoLevel = Math.min(state.ship.cargoLevel + 1, CARGO_UPGRADES.length);
+        newCargoCapacity = getCargoAtLevel(newCargoLevel);
+      }
+    }
+
     const newQuests = state.quests.map((qq) =>
       qq.id === questId ? { ...qq, status: 'claimed' as QuestStatus } : qq
     );
@@ -538,8 +679,28 @@ export const useGameStore = create<GameStore>((set, get) => ({
       ...state.statistics,
       questsCompleted: state.statistics.questsCompleted + 1,
     };
-    set({ credits: newCredits, quests: newQuests, statistics: stats });
+
+    set({
+      credits: newCredits,
+      quests: newQuests,
+      statistics: stats,
+      ship: {
+        ...state.ship,
+        currentShield: newCurrentShield,
+        weaponLevel: newWeaponLevel,
+        shieldLevel: newShieldLevel,
+        cargoLevel: newCargoLevel,
+        damage: newDamage,
+        maxShield: newMaxShield,
+        cargoCapacity: newCargoCapacity,
+      },
+      cargo: newCargo,
+    });
     get().saveGame();
-    return true;
+
+    return {
+      success: true,
+      narrativeText: q.reward.narrativeText,
+    };
   },
 }));

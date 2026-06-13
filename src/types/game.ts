@@ -27,7 +27,15 @@ export interface UpgradeLevel {
   value: number;
 }
 
-export type QuestStatus = 'active' | 'completed' | 'claimed';
+export type QuestStatus = 'locked' | 'active' | 'completed' | 'claimed';
+
+export interface QuestReward {
+  credits?: number;
+  shieldRepair?: number;
+  cargoBonus?: { goodId: string; quantity: number }[];
+  unlockUpgrade?: 'shield' | 'cargo' | 'weapon';
+  narrativeText?: string;
+}
 
 export interface Quest {
   id: string;
@@ -37,14 +45,28 @@ export interface Quest {
   target: number;
   targetGoodId?: string;
   targetPlanetId?: string;
-  rewardCredits: number;
+  reward: QuestReward;
   rewardDescription: string;
+  questLineId?: string;
+  questLineOrder?: number;
+  prerequisiteQuestIds?: string[];
+  storyIntro?: string;
+  storyOutro?: string;
+}
+
+export interface QuestLine {
+  id: string;
+  title: string;
+  description: string;
+  icon: string;
+  questIds: string[];
 }
 
 export interface QuestState {
   id: string;
   status: QuestStatus;
   progress: number;
+  unlockedAt?: number;
 }
 
 export interface CargoItem {
